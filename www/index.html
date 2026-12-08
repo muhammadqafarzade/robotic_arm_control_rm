@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Arm Control</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+html,body{margin:0;height:100%;background:#0f1419;color:#e6edf3;font-family:system-ui,-apple-system,Roboto,sans-serif;overflow:hidden;overscroll-behavior:none}
+body{display:flex;flex-direction:column}
+header{flex:none;height:46px;display:flex;align-items:center;gap:10px;padding:0 12px;background:#161b22;border-bottom:1px solid #263040}
+#dot{width:12px;height:12px;border-radius:50%;background:#6b7785;flex:none}
+#dot.warn{background:#e3b341}#dot.ok{background:#3fb950}
+#status{flex:1;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#9fb0c3}
+button.top{height:34px;padding:0 14px;border-radius:8px;border:1px solid #33445a;background:#1f2a38;color:#e6edf3;font-size:14px}
+button.top:active{background:#2c3b50}
+svg#stage{flex:1;min-height:0;width:100%;touch-action:none;display:block}
+.pad circle.bg{fill:var(--c);fill-opacity:.16;stroke:var(--c);stroke-width:3}
+.pad polygon{fill:var(--c)}
+.pad.on circle.bg{fill-opacity:.85}
+.pad.on polygon{fill:#0f1419}
+.pad{cursor:pointer}
+#magnet rect{fill:#ba68c8;fill-opacity:.16;stroke:#ba68c8;stroke-width:3}
+#magnet.on rect{fill-opacity:.85}
+#magnet text{fill:#e6edf3;font-size:26px;font-weight:600;text-anchor:middle;dominant-baseline:central}
+.lbl{font-size:21px;font-weight:600;dominant-baseline:central}
+.small{font-size:15px;fill:#6b7785;dominant-baseline:central}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center;z-index:10}
+#modal .box{background:#161b22;border:1px solid #33445a;border-radius:12px;padding:14px;width:min(420px,92vw);max-height:84vh;overflow:auto}
+#modal h3{margin:0 0 8px;font-size:17px}
+#modal p{margin:6px 0;font-size:13px;color:#9fb0c3;line-height:1.4}
+#modal .dev{display:block;width:100%;text-align:left;margin:6px 0;padding:12px;border-radius:8px;border:1px solid #33445a;background:#1f2a38;color:#e6edf3;font-size:15px}
+</style>
+</head>
+<body>
+<header>
+  <div id="dot"></div>
+  <div id="status">Loading…</div>
+  <button class="top" id="btnHome">Home 90°</button>
+  <button class="top" id="btnConn">Bluetooth</button>
+</header>
+<svg id="stage" viewBox="0 0 1000 560" preserveAspectRatio="xMidYMid meet"></svg>
+
+<div id="modal"><div class="box">
+  <h3>Select HC-06</h3>
+  <div id="devlist"></div>
+  <p id="devhint"></p>
+  <button class="top" id="btnClose" style="margin-top:8px">Close</button>
+</div></div>
+
+<script src="cordova.js"></script>
+<script>
+"use strict";
+/* ===== Настройки (должны совпадать с прошивкой) ===== */
+const SERVO_SPEED = 40;          // град/сек
+const ANG_MIN = 10, ANG_MAX = 170;
+const SEND_MS = 70;              // как часто повторять состояние кнопок
+const NS = "http://www.w3.org/2000/svg";
+
+/* ===== Состояние ===== */
+// cmd: [база, J1, J2, J3, J4], каждое -1 / 0 / +1
+let cmd = [0,0,0,0];            // [base, J1, J2, J3]
+let angles = [90,90,90];
+let magnet = false, homing = false;
+let connected = false, lastReply = 0;
+
+/* ===== Геометрия руки (вид сбоку) ===== */
+const J = [
+  {name:"Shoulder",  c:"#4fc3f7", L:150, rel:65},
+  {name:"Elbow", c:"#81c784", L:125, rel:-60},
+  {name:"Wrist",  c:"#ffd54f", L:85,  rel:-85},
+];
+const PIVOT = {x:250, y:420};
+const BASE_C = "#90a4ae", MAG_C = "#ba68c8";
+
+const svg = document.getElementById("stage");
+function el(tag, attrs, parent){
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  (parent || svg).appendChild(e);
+  return e;
+}
+
+/* ===== Рисуем сцену ===== */
+el("line",{x1:30,y1:446,x2:620,y2:446,stroke:"#33445a","stroke-width":4,"stroke-linecap":"round"});
+el("rect",{x:200,y:420,width:100,height:26,rx:6,fill:"#24303f",stroke:BASE_C,"stroke-width":3});
+const links = [], joints = [], jnum = [];
+J.forEach((j,i)=>{
+  links.push(el("line",{stroke:"#cfd8dc","stroke-width":20,"stroke-linecap":"round"}));
+});
+const magnetG = el("g",{});
+const magRect = el("rect",{x:0,y:-14,width:26,height:28,rx:5,fill:"#2a1f33",stroke:MAG_C,"stroke-width":3}, magnetG);
+J.forEach((j,i)=>{
+  joints.push(el("circle",{r:17,fill:"#0f1419",stroke:j.c,"stroke-width":5}));
+  jnum.push(Object.assign(el("text",{fill:j.c,"font-size":19,"font-weight":700,"text-anchor":"middle","dominant-baseline":"central"}),{textContent:String(i+1)}));
+});
+
+/* Подписи и кнопки */
+const pads = [];
+function triangle(x,y,dir){
+  const s = {
+    up:    [[0,-15],[17,11],[-17,11]],
+    down:  [[0,15],[17,-11],[-17,-11]],
+    left:  [[-15,0],[11,-17],[11,17]],
+    right: [[15,0],[-11,-17],[-11,17]],
+  }[dir];
+  return s.map(p=>(x+p[0])+","+(y+p[1])).join(" ");
+}
+function addPad(ch, d, x, y, color, dir){
+  const g = el("g",{class:"pad"});
+  g.style.setProperty("--c", color);
+  el("circle",{class:"bg",cx:x,cy:y,r:40}, g);
+  el("polygon",{points:triangle(x,y,dir)}, g);
+  const p = {ch, d, g};
+  pads.push(p);
+  g.addEventListener("pointerdown", e=>padDown(e,p));
+  ["pointerup","pointercancel","lostpointercapture"].forEach(t=>g.addEventListener(t, padUp));
+  g.addEventListener("contextmenu", e=>e.preventDefault());
+}
+
+// Основание (шаговик): влево / вправо
+addPad(0,-1, 130,508, BASE_C,"left");
+addPad(0,+1, 370,508, BASE_C,"right");
+el("text",{x:250,y:508,class:"lbl",fill:BASE_C,"text-anchor":"middle"}).textContent = "Base";
+
+// Суставы: ▼ и ▲ в правой колонке
+J.forEach((j,i)=>{
+  const y = 70 + i*115;
+  const t = el("text",{x:645,y:y-12,class:"lbl",fill:j.c});
+  t.textContent = (i+1)+" "+j.name;
+  const a = el("text",{x:645,y:y+16,class:"small"});
+  a.id = "ang"+i; a.textContent = "90°";
+  addPad(i+1,-1, 845,y, j.c,"down");
+  addPad(i+1,+1, 940,y, j.c,"up");
+});
+
+// Электромагнит
+const magBtn = el("g",{id:"magnet",style:"cursor:pointer"});
+el("rect",{x:650,y:405,width:320,height:80,rx:40}, magBtn);
+const magTxt = el("text",{x:810,y:445}, magBtn);
+magTxt.textContent = "MAGNET: off";
+magBtn.addEventListener("pointerdown", e=>{ e.preventDefault(); toggleMagnet(); });
+
+/* ===== Нажатия (мультитач) ===== */
+const active = new Map(); // pointerId -> pad
+function padDown(e,p){
+  e.preventDefault();
+  try{ p.g.setPointerCapture(e.pointerId); }catch(_){}
+  active.set(e.pointerId, p);
+  p.g.classList.add("on");
+  if (navigator.vibrate) navigator.vibrate(12);
+  recompute();
+}
+function padUp(e){
+  const p = active.get(e.pointerId);
+  if (!p) return;
+  active.delete(e.pointerId);
+  if (![...active.values()].includes(p)) p.g.classList.remove("on");
+  recompute();
+}
+function releaseAll(){
+  active.clear();
+  pads.forEach(p=>p.g.classList.remove("on"));
+  recompute();
+}
+window.addEventListener("blur", releaseAll);
+document.addEventListener("visibilitychange", ()=>{ if(document.hidden) releaseAll(); });
+document.addEventListener("contextmenu", e=>e.preventDefault());
+
+function recompute(){
+  const s = [0,0,0,0];
+  for (const p of active.values()) s[p.ch] += p.d;
+  cmd = s.map(v=>Math.max(-1,Math.min(1,v)));
+  if (cmd.slice(1).some(v=>v!==0)) homing = false;
+  tick();
+}
+
+/* ===== Отправка ===== */
+let lastKey = "0,0,0,0", rep = 0;
+function tick(){
+  const key = cmd.join(",");
+  const any = cmd.some(v=>v!==0);
+  if (key !== lastKey){ lastKey = key; rep = any ? 0 : 3; send("M,"+key); }
+  else if (any){ send("M,"+key); }
+  else if (rep > 0){ rep--; send("M,"+key); }
+}
+setInterval(tick, SEND_MS);
+
+function send(line){
+  const bt = window.bluetoothSerial;
+  if (connected && bt) bt.write(line+"\n", ()=>{}, ()=>{});
+}
+function toggleMagnet(){
+  magnet = !magnet;
+  send("G,"+(magnet?1:0));
+  renderMagnet();
+}
+function renderMagnet(){
+  magBtn.classList.toggle("on", magnet);
+  magTxt.textContent = "MAGNET: " + (magnet ? "ON" : "off");
+  magRect.setAttribute("fill", magnet ? MAG_C : "#2a1f33");
+}
+document.getElementById("btnHome").addEventListener("click", ()=>{
+  homing = true; send("H");
+});
+
+/* ===== Локальная модель (рисует руку, пока нет обратной связи) ===== */
+let tPrev = performance.now();
+function frame(t){
+  const dt = Math.min(0.1, (t - tPrev)/1000); tPrev = t;
+  for (let i=0;i<J.length;i++){
+    let d = cmd[i+1];
+    if (homing){
+      const diff = 90 - angles[i];
+      d = Math.abs(diff) < 0.5 ? 0 : Math.sign(diff);
+    }
+    angles[i] = Math.max(ANG_MIN, Math.min(ANG_MAX, angles[i] + d*SERVO_SPEED*dt));
+  }
+  if (homing && angles.every(a=>Math.abs(a-90)<0.5)) homing = false;
+  draw();
+  statusTick();
+  requestAnimationFrame(frame);
+}
+function draw(){
+  let x = PIVOT.x, y = PIVOT.y, phi = 0;
+  for (let i=0;i<J.length;i++){
+    const d = angles[i] - 90;
+    phi = (i===0 ? J[0].rel : phi + J[i].rel) + d;
+    const r = phi*Math.PI/180;
+    const nx = x + J[i].L*Math.cos(r), ny = y - J[i].L*Math.sin(r);
+    links[i].setAttribute("x1",x);  links[i].setAttribute("y1",y);
+    links[i].setAttribute("x2",nx); links[i].setAttribute("y2",ny);
+    joints[i].setAttribute("cx",x); joints[i].setAttribute("cy",y);
+    jnum[i].setAttribute("x",x);    jnum[i].setAttribute("y",y+1);
+    document.getElementById("ang"+i).textContent = Math.round(angles[i]) + "°";
+    x = nx; y = ny;
+  }
+  magnetG.setAttribute("transform","translate("+x+","+y+") rotate("+(-phi)+")");
+}
+
+/* ===== Статус ===== */
+const dot = document.getElementById("dot"), statusEl = document.getElementById("status");
+function setStatus(txt, cls){ statusEl.textContent = txt; dot.className = cls||""; }
+let lastStatusTxt = "";
+function statusTick(){
+  let txt, cls;
+  if (!window.bluetoothSerial){ txt = "Demo mode (no Bluetooth) - drawing only"; cls = ""; }
+  else if (!connected){ txt = "Not connected"; cls = ""; }
+  else if (performance.now() - lastReply < 1500){ txt = "Arduino link: OK"; cls = "ok"; }
+  else { txt = "Connected to HC-06, Arduino not responding"; cls = "warn"; }
+  if (txt !== lastStatusTxt){ lastStatusTxt = txt; setStatus(txt, cls); }
+}
+
+/* ===== Bluetooth (Cordova bluetoothSerial) ===== */
+const modal = document.getElementById("modal"), devlist = document.getElementById("devlist"), devhint = document.getElementById("devhint");
+document.getElementById("btnClose").onclick = ()=>modal.style.display = "none";
+document.getElementById("btnConn").onclick = ()=>{
+  const bt = window.bluetoothSerial;
+  if (!bt){
+    devlist.innerHTML = "";
+    devhint.textContent = "Bluetooth only works in the installed app (APK). In a browser, demo mode just moves the drawing.";
+    modal.style.display = "flex"; return;
+  }
+  if (connected){ bt.disconnect(()=>{ connected = false; }, ()=>{}); return; }
+  ensurePermissions(()=>{
+    bt.list(devs=>{
+      devlist.innerHTML = "";
+      devs.forEach(d=>{
+        const b = document.createElement("button");
+        b.className = "dev"; b.textContent = (d.name||"?") + "  —  " + d.address;
+        b.onclick = ()=>connectTo(d.address);
+        devlist.appendChild(b);
+      });
+      devhint.textContent = devs.length
+        ? "If HC-06 is not listed, pair it first in your phone's Bluetooth settings (PIN 1234 or 0000)."
+        : "No paired devices. Pair HC-06 in your phone's Bluetooth settings (PIN 1234 or 0000), then come back.";
+      modal.style.display = "flex";
+    }, err=>setStatus("Bluetooth error: "+err));
+  });
+};
+function ensurePermissions(cb){
+  const p = window.cordova && cordova.plugins && cordova.plugins.permissions;
+  if (!p) return cb();
+  p.requestPermissions(["android.permission.BLUETOOTH_CONNECT","android.permission.BLUETOOTH_SCAN"], ()=>cb(), ()=>cb());
+}
+function connectTo(addr){
+  modal.style.display = "none";
+  setStatus("Connecting…","warn");
+  const bt = window.bluetoothSerial;
+  bt.connect(addr, ()=>{
+    connected = true; lastReply = 0;
+    bt.subscribe("\n", onData, ()=>{});
+    lastKey = "x"; send("G,"+(magnet?1:0)); tick();
+  }, err=>{ connected = false; setStatus("Connection failed: "+err); });
+}
+function onData(line){
+  const m = String(line).trim().split(",");
+  if (m[0] !== "S" || m.length < 5) return;
+  lastReply = performance.now();
+  for (let i=0;i<J.length;i++){
+    const a = parseFloat(m[i+1]);
+    if (!isNaN(a) && Math.abs(a - angles[i]) > 6) angles[i] = a;   // подтягиваем модель к реальности
+  }
+}
+
+/* ===== Запуск ===== */
+renderMagnet();
+requestAnimationFrame(frame);
+try{ if (navigator.wakeLock) navigator.wakeLock.request("screen").catch(()=>{}); }catch(_){}
+document.addEventListener("deviceready", ()=>{ statusTick(); }, false);
+</script>
+</body>
+</html>
